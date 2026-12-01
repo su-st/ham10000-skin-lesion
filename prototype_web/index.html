@@ -55,6 +55,8 @@
   .cams canvas { width: 100%; height: auto; border-radius: 6px; display: block; }
   .cams figcaption { font-size: .9rem; color: var(--muted); margin-bottom: 8px; }
   .hint { color: var(--muted); font-size: .95rem; margin-top: 12px; }
+  .loaderr { margin-top: 10px; font-size: .9rem; line-height: 1.6; color: var(--muted); }
+  .loaderr code { font-size: .8rem; word-break: break-all; }
   .edu ul { margin: 4px 0 12px; padding-left: 22px; }
   .edu a { color: var(--accent); }
   .edu-note { color: var(--muted); font-size: .95rem; margin: -4px 0 4px; }
@@ -65,7 +67,7 @@
 <main>
   <h1>皮膚鏡影像病灶分類原型</h1>
   <div class="notice">
-    <p><strong>本系統僅供數位醫學與影像導論課程展示，不能取代醫師診斷。</strong>模型以 HAM10000 皮膚鏡影像訓練，只適用皮膚鏡影像，一般手機拍攝的照片結果沒有參考價值。模型會判斷錯誤，測試資料中約三分之一的黑色素瘤未被判為黑色素瘤。</p>
+    <p><strong>本系統僅供教學研究，不作為臨床診斷依據。</strong>模型以 HAM10000 皮膚鏡影像訓練，只適用皮膚鏡影像，一般手機拍攝的照片結果沒有參考價值。模型會判斷錯誤，測試資料中約三分之一的黑色素瘤未被判為黑色素瘤。</p>
     <p>上傳的影像只在您的瀏覽器中處理，不會傳送到任何伺服器，系統也不儲存任何影像。</p>
   </div>
 
@@ -79,6 +81,7 @@
         <button id="run" disabled>模型載入中</button>
       </div>
       <div id="status">模型載入中（約 16 MB，第一次開啟需要幾秒鐘）</div>
+      <div id="loaderr" class="loaderr" hidden></div>
     </section>
     <section class="card">
       <p class="card-title">七類預測機率</p>
@@ -110,7 +113,7 @@
   'use strict';
   // 部署設定：Hugging Face 上的 Space 名稱。若靜態網址讀不到大檔案，改從這裡下載
   var SPACE_REPO = 'JUNG1127/skin-lesion-demo';
-  var ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+  var ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/';
   var IMG_SIZE = 224, CAM_HW = 7, OUT_SIZE = 448, MEL_THRESHOLD = 0.16;
   var CLASS_ORDER = Lesion.CLASS_ORDER, MEL = CLASS_ORDER.indexOf('mel');
   var CLASS_ZH = { akiec: '光化性角化症與表皮內癌', bcc: '基底細胞癌', bkl: '良性角化病灶', df: '皮膚纖維瘤',
@@ -122,18 +125,40 @@
   function setStatus(t) { $('status').textContent = t; }
 
   async function fetchBig(localUrl, remoteUrl) {
-    try {
-      var r = await fetch(localUrl);
-      if (r.ok) { var b = await r.arrayBuffer(); if (b.byteLength > 1000000) return b; }
-    } catch (e) { /* 改用備援網址 */ }
-    var r2 = await fetch(remoteUrl);
-    if (!r2.ok) throw new Error('下載失敗：' + remoteUrl);
-    return await r2.arrayBuffer();
+    // 手機網路不穩時下載可能中斷，每個網址各試兩次
+    var urls = [localUrl, localUrl, remoteUrl, remoteUrl], last = null;
+    for (var i = 0; i < urls.length; i++) {
+      try {
+        var r = await fetch(urls[i], { cache: i % 2 ? 'reload' : 'default' });
+        if (!r.ok) { last = new Error('HTTP ' + r.status); continue; }
+        var b = await r.arrayBuffer();
+        if (b.byteLength > 1000000) return b;
+        last = new Error('檔案不完整（' + b.byteLength + ' bytes）');
+      } catch (e) { last = e; }
+    }
+    throw last || new Error('下載失敗');
+  }
+
+  function inAppBrowser() {
+    return /Instagram|FBAN|FBAV|Line\/|MicroMessenger|KAKAOTALK/i.test(navigator.userAgent);
+  }
+
+  function showLoadError(stage, e) {
+    var box = $('loaderr'), msg = String((e && (e.message || e)) || '').slice(0, 160);
+    box.innerHTML = '';
+    var p1 = document.createElement('p');
+    p1.textContent = inAppBrowser()
+      ? '您目前是從 App 內建的瀏覽器開啟，請點右上角選單改用 Safari 或 Chrome 開啟，或改用電腦。'
+      : '請改用 Safari 或 Chrome 重新開啟，手機仍無法使用時請改用電腦。';
+    var p2 = document.createElement('p');
+    p2.innerHTML = '錯誤資訊（回報問題時請截圖）：<code></code>';
+    p2.querySelector('code').textContent = stage + '｜' + msg + '｜' + navigator.userAgent;
+    box.append(p1, p2); box.hidden = false;
   }
 
   async function wasmBase() {
     try {
-      var r = await fetch('ort-wasm-simd-threaded.wasm', { method: 'HEAD' });
+      var r = await fetch('ort-wasm-simd.wasm', { method: 'HEAD' });
       var n = Number(r.headers.get('content-length') || 0);
       if (r.ok && (n === 0 || n > 1000000)) return './';
     } catch (e) { /* 改用 CDN */ }
@@ -141,12 +166,19 @@
   }
 
   async function init() {
+    var stage = '準備';
     try {
       try { links = await (await fetch('links.json', { cache: 'no-store' })).json(); } catch (e) { links = {}; }
+      // iPhone 的 Safari 無法配置多執行緒版本所需的 4 GB 共享記憶體，固定用單執行緒版本
       ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = false;
       ort.env.wasm.wasmPaths = await wasmBase();
+      stage = '下載模型';
       var model = await fetchBig('model.onnx', 'https://huggingface.co/spaces/' + SPACE_REPO + '/resolve/main/model.onnx');
+      stage = '建立模型';
       session = await ort.InferenceSession.create(model, { executionProviders: ['wasm'] });
+      model = null;
+      stage = '暖機';
       // 暖機，讓顯示的推論時間反映穩定狀態
       await session.run({ input: new ort.Tensor('float32', new Float32Array(3 * IMG_SIZE * IMG_SIZE), [1, 3, IMG_SIZE, IMG_SIZE]) });
       setStatus('模型已就緒，請上傳影像。');
@@ -156,6 +188,7 @@
       console.error(e);
       setStatus('模型載入失敗，請重新整理頁面再試一次。');
       $('run').textContent = '模型載入失敗';
+      showLoadError(stage, e);
     }
   }
 

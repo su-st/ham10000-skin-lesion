@@ -48,7 +48,7 @@
 
 `prototype_web/` 是正式部署的網頁版，部署於 Hugging Face Spaces（Static）。
 
-- 模型轉成 ONNX 格式（`tools/export_onnx.py`），以 onnxruntime-web 1.20.1 在使用者的瀏覽器中執行，上傳的影像不會傳送到伺服器。
+- 模型轉成 ONNX 格式（`tools/export_onnx.py`），以 onnxruntime-web 1.18.0（單執行緒版本）在使用者的瀏覽器中執行，上傳的影像不會傳送到伺服器。
 - 功能：七類預測機率、Grad-CAM 熱圖、黑色素瘤就醫提示（閾值 0.16，為種子 42 驗證集上 F2 分數最大的閾值）、衛教資源連結。
 - 前處理與 02 相同：轉 RGB → 雙線性縮放為 224 × 224 → ImageNet 正規化。`lesion.js` 的縮放移植自 Pillow，與 PIL 逐像素相同（`python tools/check_resize_port.py`）。
 - 驗證：以種子 42 依病灶切分的測試集（1,503 張）比對，七類機率最大差異 0.0140，預測類別一致 99.73%，差異來自 02 以 GPU 半精度計算。熱圖與 PyTorch Grad-CAM 的最大差異為 0.0039。
